@@ -1,0 +1,312 @@
+"""Unit tests for the pure Python + ONNX cardbot card-play backend."""
+
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+SRC_DIR = Path(__file__).resolve().parent.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from cardbot.encoder import (
+    K_NT,
+    K_PLY_DIM,
+    K_STATE_DIM,
+    ben_card_to_cb,
+    ben_strain_to_cb,
+    canon_card,
+    canon_suit,
+    cb_card_to_ben,
+    encode_state,
+    trick_winner_idx,
+)
+from cardbot.sampler import HiddenSampler
+
+
+def test_card_and_suit_roundtrip() -> None:
+    for c52 in range(52):
+        cb = ben_card_to_cb(c52)
+        assert 0 <= cb < 52
+        assert cb_card_to_ben(cb) == c52
+    # BEN 0=AS -> cardbot 51=AS; BEN 51=2C -> cardbot 0=2C
+    assert ben_card_to_cb(0) == 51
+    assert ben_card_to_cb(51) == 0
+    assert ben_strain_to_cb(0) == K_NT
+    assert ben_strain_to_cb(1) == 3  # S
+    assert ben_strain_to_cb(4) == 0  # C
+    for strain in range(4):
+        assert canon_suit(strain, strain) == 0
+
+
+def test_trick_winner() -> None:
+    # Clubs led: 2C, AC, 2S (spades trump) -> 2S wins; in NT -> AC wins
+    cards = [0, 12, 39]
+    assert trick_winner_idx(cards, 3) == 2
+    assert trick_winner_idx(cards, K_NT) == 1
+
+
+def test_sampler_counts_marginals_and_weighted_draw() -> None:
+    # 2 hidden seats, 10 unseen cards (5 each), seat 0 void in clubs (suit 0)
+    # 3 clubs unseen (must all go to seat 1), 7 diamonds unseen (5 to seat 0, 2 to seat 1) -> C(7, 5) = 21 deals
+    unseen_clubs = (1 << 0) | (1 << 1) | (1 << 2)
+    unseen_diamonds = sum(1 << (13 + r) for r in range(7))
+    unseen = unseen_clubs | unseen_diamonds
+    played = ((1 << 52) - 1) ^ unseen
+
+    samp = HiddenSampler(
+        observer=0,
+        declarer=2,
+        dummy_visible=True,
+        known_masks={0: 0, 2: 0},
+        played_mask=played,
+        hand_counts=[0, 5, 0, 5],
+        void_suits=[0, 1 << 0, 0, 0],  # seat 1 (hidden slot 0) void in clubs
+    )
+    assert samp.hidden_seats == [1, 3]
+    assert samp.count() == float(math.comb(7, 5))
+
+    enum = samp.enumerate(100)
+    assert len(enum) == 21
+    keys = {(h[1], h[3]) for h in enum}
+    assert len(keys) == 21
+
+    marg = samp.card_marginals()
+    for r in range(3):
+        assert marg[r, 0] == 0.0 and abs(marg[r, 1] - 1.0) < 1e-9
+    for r in range(7):
+        assert abs(marg[13 + r, 0] - 5.0 / 7.0) < 1e-9
+        assert abs(marg[13 + r, 1] - 2.0 / 7.0) < 1e-9
+
+    rng = np.random.default_rng(42)
+    w = np.ones((52, 3), dtype=np.float64)
+    w[13, 0] = 10.0  # strongly favor hidden slot 0 holding 2D
+    batch = samp.sample_batch(500, rng, card_weights=w)
+    assert len(batch) == 500
+    hits = 0
+    for h in batch:
+        assert h[1].bit_count() == 5 and h[3].bit_count() == 5
+        assert (h[1] & unseen_clubs) == 0
+        assert (h[1] | h[3]) == unseen
+        if (h[1] >> 13) & 1:
+            hits += 1
+    assert hits > 420  # strongly shifted above uniform 5/7 (~357)
+
+
+def test_encoder_shapes() -> None:
+    st, hi, np_len = encode_state(
+        seat=1,
+        declarer=0,
+        cb_strain=3,
+        level=4,
+        doubled=0,
+        decl_vul=True,
+        own_mask=(1 << 51) | (1 << 50),
+        dummy_mask=0,
+        decl_mask=0,
+        dummy_visible=False,
+        history_records=[],
+        cur_trick_seats=[],
+        cur_trick_cards=[],
+        void_suits=[0, 0, 0, 0],
+        tricks_ns=0,
+        tricks_ew=0,
+        bidinfo_seat=np.zeros(15, dtype=np.float32),
+    )
+    assert st.shape == (K_STATE_DIM,)
+    assert hi.shape == (1, K_PLY_DIM)
+    assert np_len == 0
+    # Trump=spades -> canon card of AS (51) is 0*13 + 12 = 12
+    assert st[canon_card(51, 3)] == 1.0
+    assert st[548] == 1.0  # leading
+    assert st[553] == 1.0  # decl vul
+
+
+def test_cardbot_role() -> None:
+    from types import SimpleNamespace
+    from cardbot.role import cardbot_role
+
+    def models(**kw):
+        base = dict(cardbot=object(), cardbot_use_declaring=True, cardbot_use_defending=False,
+                    cardbot_own_pick=False, cardbot_start_trick=2, cardbot_stop_trick=8,
+                    cardbot_ben_dd_declaring=True, cardbot_ben_dd_defending=False)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    m = models()
+    assert cardbot_role(m, 3, 1) == 'blend'           # declarer, trick 2
+    assert cardbot_role(m, 1, 7) == 'blend'           # dummy, trick 8 (last one on)
+    assert cardbot_role(m, 3, 0) is None              # trick 1: before cardbot_start_trick
+    assert cardbot_role(m, 3, 8) is None              # trick 9: after cardbot_stop_trick
+    assert cardbot_role(m, 0, 3) is None              # defender, defending off
+    assert cardbot_role(models(cardbot_use_defending=True), 2, 3) == 'alone'
+    assert cardbot_role(models(cardbot_own_pick=True), 3, 3) == 'own'
+    assert cardbot_role(models(cardbot=None), 3, 3) is None   # engine not loaded
+
+
+def test_fast_scores_nn() -> None:
+    from types import SimpleNamespace
+    import deck52
+    from cardbot.engine import CardbotEngine
+    from cardbot.encoder import ben_card_to_cb
+
+    # Two spade pips (2S=12, 3S=11 in BEN52) + AS (0 in BEN52)
+    ev = SimpleNamespace(
+        legal_cb=[ben_card_to_cb(0), ben_card_to_cb(11), ben_card_to_cb(12)],
+        fast_probs=np.array([0.6, 0.25, 0.15], dtype=np.float32),
+    )
+    s32 = CardbotEngine.fast_scores_nn(None, ev, 32)
+    assert s32.shape == (32,)
+    assert abs(float(s32[deck52.card52to32(0)]) - 0.6) < 1e-6
+    # Both pips collapse into the same 32-card pip slot and sum to 0.40
+    assert abs(float(s32[deck52.card52to32(11)]) - 0.40) < 1e-6
+    assert abs(float(s32.sum()) - 1.0) < 1e-6
+
+    s52 = CardbotEngine.fast_scores_nn(None, ev, 52)
+    assert s52.shape == (52,)
+    assert abs(float(s52[0]) - 0.6) < 1e-6
+    assert abs(float(s52[11]) - 0.25) < 1e-6
+    assert abs(float(s52[12]) - 0.15) < 1e-6
+
+
+def test_auction_ll_opponent_weight() -> None:
+    from cardbot.engine import CardbotConfig, CardbotEngine
+
+    ll_p = np.array([-1.0, -2.0])
+    ll_o = np.array([-4.0, -8.0])
+    # Default: opponents weighted like partner (the previous single auc_weight behaviour)
+    cfg = CardbotConfig(auc_weight=0.45)
+    assert np.allclose(CardbotEngine._weigh_auction_ll(cfg, ll_p, ll_o), 0.45 * (ll_p + ll_o))
+    # Opponents' bids ignored
+    cfg = CardbotConfig(auc_weight=0.45, auc_weight_opponents=0.0)
+    assert np.allclose(CardbotEngine._weigh_auction_ll(cfg, ll_p, ll_o), 0.45 * ll_p)
+    cfg = CardbotConfig(auc_weight=0.45, auc_weight_opponents=0.1)
+    assert np.allclose(CardbotEngine._weigh_auction_ll(cfg, ll_p, ll_o), 0.45 * ll_p + 0.1 * ll_o)
+
+
+def test_mask_bidinfo_states() -> None:
+    from cardbot.encoder import K_BIDINFO
+    from cardbot.engine import CardbotConfig, CardbotEngine
+
+    for dim in (K_STATE_DIM, 629):
+        shared = np.ones(dim, dtype=np.float32)  # v1 path: fast_state is belief_state
+        f, b = CardbotEngine._mask_bidinfo_states("off", shared, shared)
+        assert f is shared and b is shared
+
+        f, b = CardbotEngine._mask_bidinfo_states("belief", shared, shared)
+        assert np.all(b[K_BIDINFO] == 0.0) and b.sum() == dim - 15
+        assert np.all(f == 1.0)
+        assert np.all(shared == 1.0)  # never masked in place
+
+        f, b = CardbotEngine._mask_bidinfo_states("all", shared, shared)
+        assert np.all(f[K_BIDINFO] == 0.0) and np.all(b[K_BIDINFO] == 0.0)
+        assert f.sum() == dim - 15 and np.all(shared == 1.0)
+
+    try:
+        CardbotEngine(CardbotConfig(mask_bidinfo="opponents"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid mask_bidinfo accepted")
+
+
+def test_select_lead_card_in_suit() -> None:
+    import types
+    from types import SimpleNamespace
+    if "colorama" not in sys.modules:  # carding imports colorama for its printing only
+        try:
+            import colorama  # noqa: F401
+        except ImportError:
+            col = types.ModuleType("colorama")
+            col.Fore = col.Back = col.Style = SimpleNamespace(__getattr__=lambda _: "")
+            col.init = lambda *a, **k: None
+            sys.modules["colorama"] = col
+    import binary
+    import carding
+    import deck52
+
+    hand52 = binary.parse_hand_f(52)("KQJ5.A832.T76.94")
+    models = SimpleNamespace(lead_from_pips_nt="24", lead_from_pips_suit="135")
+    rng = np.random.default_rng(1)
+    S, H, D, C = 0, 13, 26, 39  # BEN52: suit * 13 + rank, rank 0 = ace
+
+    def lead(c52, contract):
+        return carding.select_lead_card_in_suit(hand52, c52, rng, contract, models, False)
+
+    # Honours and 9s: top of the touching sequence in our hand
+    assert lead(S + 2, "4H") == S + 1  # Q from KQJ -> K
+    assert lead(S + 3, "3N") == S + 1  # J from KQJ -> K
+    assert lead(H + 0, "4S") == H + 0  # A stays
+    assert lead(D + 4, "4S") == D + 4  # T from T76 stays (9 not held)
+    assert lead(C + 5, "4S") == C + 5  # 9 from 94 stays
+    # Small cards: BEN's select_right_card for that suit
+    for c52, contract in ((H + 11, "4S"), (D + 8, "3N"), (S + 9, "3N")):
+        expect = int(carding.select_right_card(hand52, deck52.card52to32(c52), np.random.default_rng(1), contract, models, False))
+        got = carding.select_lead_card_in_suit(hand52, c52, np.random.default_rng(1), contract, models, False)
+        assert got == expect and got // 13 == c52 // 13 and hand52.reshape(-1)[got] == 1
+    # Small trump: lowest trump
+    assert lead(H + 11, "4H") == H + 12
+
+
+def test_rich_encoder_shapes_and_auction() -> None:
+    from cardbot.encoder import K_RICH_PLY_DIM, K_RICH_STATE_DIM, encode_rich_state, parse_ben_auction
+
+    dealer, calls = parse_ben_auction(["PAD_START", "1S", "PASS", "4S", "X", "XX", "PASS", "PASS", "PASS"])
+    assert dealer == 1
+    assert len(calls) == 8
+    assert calls[0] == 4  # 1S: (1-1)*5 + 3 + 1
+    assert calls[3] == 36  # X
+    assert calls[4] == 37  # XX
+
+    st, hi, total_len = encode_rich_state(
+        seat=1,
+        declarer=1,
+        cb_strain=3,
+        level=4,
+        doubled=2,
+        decl_vul=True,
+        own_mask=(1 << 51) | (1 << 50),
+        dummy_mask=0,
+        decl_mask=0,
+        dummy_visible=False,
+        history_records=[],
+        cur_trick_seats=[],
+        cur_trick_cards=[],
+        void_suits=[0, 0, 0, 0],
+        tricks_ns=0,
+        tricks_ew=0,
+        bidinfo_seat=np.zeros(15, dtype=np.float32),
+        auction=["PAD_START", "1S", "PASS", "4S", "X", "XX", "PASS", "PASS", "PASS"],
+    )
+    assert st.shape == (K_RICH_STATE_DIM,)
+    assert hi.shape == (8, K_RICH_PLY_DIM)
+    assert total_len == 8
+    assert st[585 + 0 * 5 + 0] == 1.0  # seat 1 (rel 0) bid trump (canon suit 0)
+    assert st[605 + 0 * 4 + 0] == 1.0  # opener = rel 0
+    assert st[605 + 3 * 4 + 2] == 1.0  # RHO (seat 0) doubled
+    assert st[605 + 0 * 4 + 3] == 1.0  # opener (rel 0) redoubled
+    assert st[622] == 1.0              # competitive (both teams made non-pass calls)
+    assert st[623] == 1.0              # jump 1S -> 4S preempt flag
+    assert hi[0, 66] == 1.0            # is_bid token
+    assert hi[0, 67] == 1.0            # level 1
+    assert hi[0, 60] == 1.0            # canon suit 0 (spades = trump)
+    assert hi[0, 65] == 1.0            # is trump suit
+    assert hi[3, 76] == 1.0            # double token
+    assert hi[4, 77] == 1.0            # redouble token
+
+
+if __name__ == "__main__":
+    test_card_and_suit_roundtrip()
+    test_trick_winner()
+    test_sampler_counts_marginals_and_weighted_draw()
+    test_encoder_shapes()
+    test_cardbot_role()
+    test_fast_scores_nn()
+    test_auction_ll_opponent_weight()
+    test_mask_bidinfo_states()
+    test_select_lead_card_in_suit()
+    test_rich_encoder_shapes_and_auction()
+    print("All cardbot unit tests passed!")

@@ -16,7 +16,7 @@ Usage::
 
     python test_bba_native.py                          # API smoke test only
     python test_bba_native.py --challenge              # + GIB-BBO CTC challenge
-    python test_bba_native.py --challenge --expected-score 109
+    python test_bba_native.py --challenge --expected-score 90
     python test_bba_native.py --challenge --boards ../Challenges/pav_first120.pbn \
         --expected-score -123 --config ./config/BEN-21GF.conf
 
@@ -193,9 +193,12 @@ def main(argv=None):
                         help="game.py config for the challenge (default: ./config/GIB-BBO.conf)")
     parser.add_argument("--boards", default="../Challenges/CTC_mayjun20.pbn",
                         help="PBN file for the challenge (default: ../Challenges/CTC_mayjun20.pbn)")
-    parser.add_argument("--expected-score", type=int, default=109,
-                        help="expected running score for the challenge (default: 109 for the CTC/GIB-BBO baseline; "
-                             "pass a new value when a BBA update changes bidding)")
+    # 90 since 0.9.0.3 (f000f47, the GIB-BBO models trained on EPBot 8744 auctions), measured on
+    # macOS ARM64 and unchanged through 0.9.0.5; it does not depend on the double-dummy backend.
+    # The old 109 was set at 0.9.0.2 on another platform: macOS scored 100 there.
+    parser.add_argument("--expected-score", type=int, default=90,
+                        help="expected running score for the challenge (default: 90 for the CTC/GIB-BBO baseline "
+                             "with the EPBot 8744 models; pass a new value when a model or BBA update changes bidding)")
     parser.add_argument("--no-expected-score", action="store_true",
                         help="don't assert on the challenge score, just report it")
     parser.add_argument("--challenge-timeout", type=int, default=900,
